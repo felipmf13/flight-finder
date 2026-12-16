@@ -26,7 +26,7 @@ from typing import Optional
 
 from ..config import SearchConfig
 from ..filters import _in_window, _parse_time
-from ..models import FlightOffer, Itinerary, Segment
+from ..models import FlightOffer, Itinerary, SearchFailure, Segment
 
 _LAYOVER_ESTIMATE_MIN = 45   # fabricated layover used when stop times are unknown
 _INBOUND_TOP_N = 5           # max inbound options stored per return date
@@ -35,7 +35,7 @@ _INBOUND_TOP_N = 5           # max inbound options stored per return date
 # (primp 1.2.x recognises chrome_144–146; older ids silently fall back to random).
 _DEFAULT_IMPERSONATE = "chrome_146"
 
-# Markers that only appear when Google serves a consent wall or bot-block page
+# Markers that only appear when Google serves a consent wall, verification or block page
 # instead of flight results. Verified absent from valid results pages, so matching
 # any of these reliably means "blocked" rather than "genuinely no flights".
 _BLOCK_MARKERS = (
@@ -43,6 +43,7 @@ _BLOCK_MARKERS = (
     "/sorry/index",
     "consent.google.com",
     "before you continue to google",
+    "verifying your request",   # served with HTTP 200, intermittently
 )
 
 
@@ -51,7 +52,8 @@ def _looks_blocked(html: str) -> bool:
     return any(m in low for m in _BLOCK_MARKERS)
 
 
-def search(cfg: SearchConfig) -> list:
+def search(cfg: SearchConfig, failures: list) -> list:
+    """Return the offers found; append a SearchFailure for each date that couldn't be checked."""
     try:
         import primp
         from fast_flights.filter import TFSData
@@ -90,16 +92,14 @@ def search(cfg: SearchConfig) -> list:
         resp = client.get("https://www.google.com/travel/flights", params=params, cookies={"SOCS": "CAI"})
         html = resp.text
         if _looks_blocked(html):
-            raise RuntimeError(
-                "Google blocked this request (consent wall or 'unusual traffic' page). "
-                "This is common on shared/datacenter IPs (e.g. cloud hosting). "
-                "Wait a minute and retry, run it locally, or route through a proxy."
-            )
+            raise RuntimeError("Google returned a verification page instead of results")
+        if resp.status_code != 200:
+            raise RuntimeError(f"Google returned HTTP {resp.status_code}")
         return html
 
     # Pre-fetch top inbound options per return date (round-trip only)
     inbound_best: dict = {}   # date -> list of (fd, itin), sorted cheapest-first
-    inbound_fetch_errors: list = []
+    inbound_failed = False
     in_window = cfg.inbound_departure_window
     in_earliest = _parse_time(in_window.earliest)
     in_latest = _parse_time(in_window.latest)
@@ -126,8 +126,13 @@ def search(cfg: SearchConfig) -> list:
             if pairs:
                 inbound_best[in_date] = pairs
         except Exception as e:
-            inbound_fetch_errors.append(str(e))
+            inbound_failed = True
+            failures.append(SearchFailure(cfg.destination.iata, cfg.origin.iata, in_date, str(e)))
         time.sleep(delay)
+
+    # Without any return flight, offers would show one-way prices as round-trip ones
+    if inbound_failed and not inbound_best:
+        return []
 
     all_offers: list = []
     seen: set = set()
@@ -136,8 +141,10 @@ def search(cfg: SearchConfig) -> list:
         try:
             html = _fetch(cfg.origin.iata, cfg.destination.iata, out_date)
         except Exception as e:
-            raise RuntimeError(f"Google Flights search failed ({out_date}): {e}")
-        time.sleep(delay)
+            failures.append(SearchFailure(cfg.origin.iata, cfg.destination.iata, out_date, str(e)))
+            continue
+        finally:
+            time.sleep(delay)
 
         for fd in _parse_html(html):
             out_price = _parse_price(fd["price"])
@@ -158,12 +165,6 @@ def search(cfg: SearchConfig) -> list:
                     for in_fd, in_itin in inbound_best[in_date]:
                         in_price = _parse_price(in_fd["price"])
                         _add(_make_offer(out_itin, in_itin, out_price, in_price, cfg, raw=raw), seen, all_offers)
-
-    if inbound_fetch_errors and not inbound_best:
-        raise RuntimeError(
-            f"Google Flights: inbound search failed — {inbound_fetch_errors[0]}. "
-            "If this repeats, wait a minute before retrying."
-        )
 
     return all_offers
 

@@ -55,7 +55,11 @@ def main() -> None:
         console.print(f"[red]Config error:[/red] {e}")
         sys.exit(1)
 
-    offers = run_search(cfg)
+    try:
+        offers = run_search(cfg)
+    except RuntimeError as e:
+        console.print(f"[red]Search failed:[/red] {e}")
+        sys.exit(1)
     print_results(offers, cfg)
 
     if args.export and offers:
