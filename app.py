@@ -1,6 +1,7 @@
 import bisect
 import io
 import json
+import logging
 import re
 import sys
 from collections import defaultdict, deque
@@ -14,6 +15,10 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 sys.path.insert(0, str(Path(__file__).parent))
+
+# Show the provider's notes on empty searches in the Streamlit Cloud logs
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("src").setLevel(logging.INFO)
 
 MAX_RESULTS = 200
 

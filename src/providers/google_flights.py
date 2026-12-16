@@ -17,6 +17,8 @@ Round-trip handling:
 Dependencies (installed via fast-flights in requirements.txt):
   primp, selectolax, protobuf
 """
+import json
+import logging
 import os
 import re
 import time
@@ -27,6 +29,8 @@ from typing import Optional
 from ..config import SearchConfig
 from ..filters import _in_window, _parse_time
 from ..models import FlightOffer, Itinerary, SearchFailure, Segment
+
+_log = logging.getLogger(__name__)
 
 _LAYOVER_ESTIMATE_MIN = 45   # fabricated layover used when stop times are unknown
 _INBOUND_TOP_N = 5           # max inbound options stored per return date
@@ -50,6 +54,65 @@ _BLOCK_MARKERS = (
 def _looks_blocked(html: str) -> bool:
     low = html.lower()
     return any(m in low for m in _BLOCK_MARKERS)
+
+
+# Results pages embed Google's raw search data under the key 'ds:1'. Items 2 and 3 hold
+# the "best" and "other" flights, and are both null when there are no flights.
+_RESULTS_DATA_RE = re.compile(
+    r"AF_initDataCallback\(\{key: 'ds:1'.*?data:(.*?), sideChannel: \{\}\}\);", re.S
+)
+
+
+def _embedded_flights(html: str) -> Optional[list]:
+    """Raw flights in the page's embedded data: [] if Google has none, None if unrecognised."""
+    m = _RESULTS_DATA_RE.search(html)
+    try:
+        data = json.loads(m.group(1))
+        if len(data) < 4:
+            return None
+        return [raw for section in data[2:4] if section for raw in section[0] or []]
+    except (AttributeError, ValueError, TypeError, LookupError):
+        return None
+
+
+def _parse_embedded(raw_flights: list) -> list:
+    """Convert embedded flights to the same dicts as _parse_html, skipping unreadable ones."""
+    def _dt(d: list, t: list) -> datetime:
+        hour, minute = (list(t) + [0])[:2]   # zeros are sent as null or left out
+        return datetime(*d, hour or 0, minute or 0)
+
+    results = []
+    for raw in raw_flights:
+        try:
+            flight = raw[0]
+            dep, arr = _dt(flight[4], flight[5]), _dt(flight[7], flight[8])
+            price = raw[1][0][1] if raw[1] and raw[1][0] else None
+            results.append({
+                "name": " and ".join(flight[1]),
+                "departure": dep.strftime("%I:%M %p"),
+                "dep_date": dep.strftime("%B %d"),
+                "arrival": arr.strftime("%I:%M %p"),
+                "arr_date": arr.strftime("%B %d"),
+                "duration": f"{flight[9] // 60} hr {flight[9] % 60} min",
+                "stops": len(flight[2]) - 1,
+                "price": str(price or ""),
+            })
+        except (TypeError, ValueError, LookupError):
+            continue
+    return results
+
+
+def _describe_page(html: str) -> str:
+    """One-line summary of a page for the logs, to identify new kinds of empty response."""
+    from selectolax.lexbor import LexborHTMLParser
+
+    parser = LexborHTMLParser(html)
+    title = parser.css_first("title")
+    for node in parser.css("script, style"):
+        node.decompose()
+    main = parser.css_first('[role="main"]') or parser.body
+    text = " ".join(main.text(separator=" ").split()) if main else ""
+    return f"{len(html)} chars, title={title.text() if title else None!r}, text={text[:300]!r}"
 
 
 def search(cfg: SearchConfig, failures: list) -> list:
@@ -80,7 +143,8 @@ def search(cfg: SearchConfig, failures: list) -> list:
     client = primp.Client(impersonate=os.getenv("PRIMP_IMPERSONATE", _DEFAULT_IMPERSONATE))
     delay = cfg.request_delay_seconds
 
-    def _fetch(from_iata: str, to_iata: str, d: date) -> str:
+    def _fetch(from_iata: str, to_iata: str, d: date) -> list:
+        """Return the priced flights, or raise if this route and date couldn't be checked."""
         tfs = TFSData.from_interface(
             flight_data=[FlightData(date=d.strftime("%Y-%m-%d"), from_airport=from_iata, to_airport=to_iata)],
             trip="one-way",
@@ -95,7 +159,24 @@ def search(cfg: SearchConfig, failures: list) -> list:
             raise RuntimeError("Google returned a verification page instead of results")
         if resp.status_code != 200:
             raise RuntimeError(f"Google returned HTTP {resp.status_code}")
-        return html
+        flights = _parse_html(html)
+        reason = None
+        if not flights:
+            # Google sometimes leaves the flight list out of the page but still embeds its data
+            embedded = _embedded_flights(html)
+            flights = _parse_embedded(embedded or [])
+            if embedded is None:
+                reason = "Google returned an unrecognised page"
+            elif embedded and not flights:
+                reason = "Google listed flights the app couldn't read"
+        priced = [f for f in flights if _parse_price(f["price"])]
+        if flights and not priced:
+            reason = "Google listed flights without prices"
+        if not priced:
+            _log.info("%s → %s %s: %s (%s)", from_iata, to_iata, d, reason or "no flights", _describe_page(html))
+        if reason:
+            raise RuntimeError(reason)
+        return priced
 
     # Pre-fetch top inbound options per return date (round-trip only)
     inbound_best: dict = {}   # date -> list of (fd, itin), sorted cheapest-first
@@ -106,12 +187,9 @@ def search(cfg: SearchConfig, failures: list) -> list:
     use_in_window = bool(in_earliest or in_latest)
     for in_date in (cfg.inbound_dates or []):
         try:
-            html = _fetch(cfg.destination.iata, cfg.origin.iata, in_date)
-            flights = _parse_html(html)
+            flights = _fetch(cfg.destination.iata, cfg.origin.iata, in_date)
             valid = []
             for f in flights:
-                if not _parse_price(f["price"]):
-                    continue
                 if use_in_window:
                     itin = _build_itinerary(f, in_date, cfg.destination.iata, cfg.origin.iata)
                     if not itin or not _in_window(itin.departure.time(), in_earliest, in_latest):
@@ -139,17 +217,15 @@ def search(cfg: SearchConfig, failures: list) -> list:
 
     for out_date in cfg.outbound_dates:
         try:
-            html = _fetch(cfg.origin.iata, cfg.destination.iata, out_date)
+            flights = _fetch(cfg.origin.iata, cfg.destination.iata, out_date)
         except Exception as e:
             failures.append(SearchFailure(cfg.origin.iata, cfg.destination.iata, out_date, str(e)))
             continue
         finally:
             time.sleep(delay)
 
-        for fd in _parse_html(html):
+        for fd in flights:
             out_price = _parse_price(fd["price"])
-            if not out_price:
-                continue
             out_itin = _build_itinerary(fd, out_date, cfg.origin.iata, cfg.destination.iata)
             if not out_itin:
                 continue
@@ -201,11 +277,9 @@ def _parse_html(html: str) -> list:
             dur_m = re.search(r"Total duration (.+?)\.", lbl)
             duration = dur_m.group(1).strip() if dur_m else ""
 
-            # Price from DOM (more precise than the aria-label "From X euros")
+            # Price from DOM (more precise than the aria-label "From X euros"); empty if Google has none
             price_el = item.css_first(".YMlIz.FpEdX")
             price = (price_el.text(strip=True) if price_el else "").replace(",", "")
-            if not price:
-                continue
 
             results.append({
                 "name": name,
