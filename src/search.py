@@ -1,5 +1,6 @@
 import io
 import sys
+from typing import Optional
 
 from rich.console import Console
 
@@ -21,29 +22,45 @@ def _load(name: str):
     return importlib.import_module(module_path)
 
 
-def run_search(cfg: SearchConfig) -> list:
+def run_search(cfg: SearchConfig, failures: Optional[list] = None) -> list:
+    """Return the filtered offers. Dates that couldn't be checked are appended to
+    `failures`; raises RuntimeError if every provider failed outright."""
+    if failures is None:
+        failures = []
     all_offers: list = []
     tried: list = []
+    errors: list = []
 
     for provider_name in cfg.providers:
         console.print(f"\n[cyan]Searching via [bold]{provider_name}[/bold]...[/cyan]")
         tried.append(provider_name)
         try:
             provider = _load(provider_name)
-            offers = provider.search(cfg)
+            offers = provider.search(cfg, failures)
             console.print(f"  [green]✓[/green] {len(offers)} offer{'s' if len(offers) != 1 else ''} returned")
             all_offers = offers
             break
         except (RuntimeError, ValueError) as e:
             console.print(f"  [yellow]⚠  {e}[/yellow]")
+            errors.append(str(e))
         except Exception as e:
             console.print(f"  [red]✗  {provider_name} failed unexpectedly: {e}[/red]")
+            errors.append(f"{provider_name} failed unexpectedly: {e}")
+
+    if failures:
+        console.print(f"  [yellow]⚠  {len(failures)} date search(es) couldn't be checked:[/yellow]")
+        for f in failures:
+            console.print(f"     [dim]{f.origin} → {f.destination} {f.date}: {f.reason}[/dim]")
+
+    if errors and len(errors) == len(tried):
+        raise RuntimeError("; ".join(errors))
 
     if not all_offers:
-        console.print(
-            f"\n[red]No results from any provider ({', '.join(tried)}).[/red] "
-            "Check your .env credentials and that IATA codes are correct."
+        hint = (
+            "Some dates couldn't be checked — wait a few minutes and try again."
+            if failures else "Check that the IATA codes are correct."
         )
+        console.print(f"\n[red]No results from any provider ({', '.join(tried)}).[/red] {hint}")
         return []
 
     console.print(f"\n[dim]Applying filters...[/dim]")

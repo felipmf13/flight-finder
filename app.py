@@ -358,6 +358,22 @@ def _result_heading(label: str) -> None:
     st.markdown(f"<h3 class='ff-heading'>{label}</h3>", unsafe_allow_html=True)
 
 
+def failure_warning(failures: list, total: int) -> str:
+    """Summarise the route/date searches that couldn't be checked, grouped by route."""
+    by_route: dict = {}
+    for f in failures:
+        by_route.setdefault(f"{f.origin} → {f.destination}", []).append(f.date)
+    routes = "\n".join(
+        f"- **{route}:** {', '.join(d.strftime('%d %b') for d in sorted(dates))}"
+        for route, dates in by_route.items()
+    )
+    reasons = "; ".join(sorted({f.reason for f in failures}))
+    return (
+        f"**{len(failures)} of {total} searches couldn't be checked**, so flights may be missing "
+        f"({reasons}). Wait a few minutes, or select fewer airports and dates.\n\n{routes}"
+    )
+
+
 def make_flight_chart(outbound_offers: list, inbound_offers: list, dark: bool = False):
     def _hour(dt) -> float:
         return dt.hour + dt.minute / 60
@@ -380,12 +396,12 @@ def make_flight_chart(outbound_offers: list, inbound_offers: list, dark: bool = 
     max_p = max(all_prices) if max(all_prices) > min(all_prices) else min(all_prices) + 1
     colorscale = [[0, "#27ae60"], [0.5, "#f1c40f"], [1, "#e74c3c"]]
 
-    has_inbound = bool(inbound_offers)
-    n_cols = 2 if has_inbound else 1
+    legs = [(t, o) for t, o in (("Outbound", outbound_offers), ("Return", inbound_offers)) if o]
+    n_cols = len(legs)
 
     fig = make_subplots(
         rows=1, cols=n_cols,
-        subplot_titles=["Outbound"] + (["Return"] if has_inbound else []),
+        subplot_titles=[title for title, _ in legs],
         shared_yaxes=True,
         horizontal_spacing=0.08,
     )
@@ -517,9 +533,8 @@ def make_flight_chart(outbound_offers: list, inbound_offers: list, dark: bool = 
             row=1, col=col,
         )
 
-    _add_leg(outbound_offers, 1)
-    if has_inbound:
-        _add_leg(inbound_offers, 2)
+    for col, (_, offers) in enumerate(legs, start=1):
+        _add_leg(offers, col)
 
     tick_vals_y = list(range(0, 25))
     tick_text_y = [f"{h:02d}:00" for h in tick_vals_y]
@@ -562,6 +577,8 @@ def main():
         st.session_state.inbound_offers = []
     if "search_label" not in st.session_state:
         st.session_state.search_label = ""
+    if "search_warnings" not in st.session_state:
+        st.session_state.search_warnings = []
 
     # ── Sidebar ────────────────────────────────────────────────────────────────
     with st.sidebar:
@@ -703,7 +720,9 @@ def main():
                 })
 
         total_tasks = len(tasks)
+        total_searches = sum(len(t["dates"]) for t in tasks)
         search_errors: list = []
+        failures: list = []
 
         def _run_task(t: dict) -> tuple:
             w = t["window"]
@@ -717,7 +736,7 @@ def main():
                 ),
                 **common_cfg,
             )
-            return t["direction"], run_search(cfg)
+            return t["direction"], run_search(cfg, failures)
 
         with ThreadPoolExecutor(max_workers=3) as executor:
             futures = {executor.submit(_run_task, t): t for t in tasks}
@@ -740,9 +759,10 @@ def main():
                     st.progress(done / total_tasks)
 
         progress_box.empty()
-        for err in search_errors:
-            st.warning(err)
+        if failures:
+            search_errors.append(failure_warning(failures, total_searches))
 
+        st.session_state.search_warnings = search_errors
         st.session_state.outbound_offers = all_outbound
         st.session_state.inbound_offers = all_inbound
         out_count = len(all_outbound)
@@ -754,13 +774,10 @@ def main():
 
         if not all_outbound and not all_inbound:
             if search_errors:
-                # The search failed (e.g. Google blocked this server) rather than
-                # succeeding with an empty result — don't blame the user's filters.
-                st.error(
-                    "The search couldn't complete — see the warning(s) above. "
-                    "This usually means Google temporarily blocked this server; "
-                    "wait a minute and try again."
-                )
+                # Flights may well exist — don't blame the user's filters.
+                st.error("The search couldn't complete, so this doesn't mean there are no flights.")
+                for err in search_errors:
+                    st.warning(err)
             else:
                 st.error("No results found. Try adjusting your filters or expanding the date range.")
             return
@@ -776,6 +793,9 @@ def main():
             unsafe_allow_html=True,
         )
         return
+
+    for warning in st.session_state.search_warnings:
+        st.warning(warning)
 
     col_count, col_sort = st.columns([2, 3])
     with col_count:
@@ -802,7 +822,10 @@ def main():
     _logo_col_cfg = {"Logo": st.column_config.ImageColumn("", width="small")}
 
     _result_heading("Outbound")
-    st.dataframe(_apply_stop_style(out_df, out_stop), use_container_width=True, hide_index=True, column_config=_logo_col_cfg)
+    if st.session_state.outbound_offers:
+        st.dataframe(_apply_stop_style(out_df, out_stop), use_container_width=True, hide_index=True, column_config=_logo_col_cfg)
+    else:
+        st.caption("No outbound flights found.")
 
     if st.session_state.inbound_offers:
         _result_heading("Return")

@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 
@@ -70,3 +70,12 @@ class FlightOffer:
     @property
     def price_per_person(self) -> float:
         return self.price / self.adults if self.adults > 0 else self.price
+
+
+@dataclass
+class SearchFailure:
+    """A single route + date that couldn't be checked (as opposed to having no flights)."""
+    origin: str
+    destination: str
+    date: date
+    reason: str
